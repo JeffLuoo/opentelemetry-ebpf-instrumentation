@@ -1,0 +1,471 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gke-managed-otel
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  annotations:
+    components.gke.io/layer: addon
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+  name: opentelemetry-collector
+  namespace: gke-managed-otel
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  annotations:
+    components.gke.io/layer: addon
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+  name: gke-managed-opentelemetry-collector
+rules:
+- apiGroups: [""]
+  # Added "services" and "endpoints" to the list below
+  resources: ["pods", "namespaces", "nodes", "services", "endpoints"] 
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["apps"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["extensions"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  annotations:
+    components.gke.io/layer: addon
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+  name: gke-managed-opentelemetry-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gke-managed-opentelemetry-collector
+subjects:
+- kind: ServiceAccount
+  name: opentelemetry-collector
+  namespace: gke-managed-otel
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: collector-config
+  namespace: gke-managed-otel
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+data:
+  collector.yaml: |
+    exporters:
+      googlecloud:
+        log:
+          default_log_name: gke-managed-otel-collector
+        user_agent: "GKE-Managed-Open-Telemetry-Collector/0.137.0 (GKE/1.33.5-gke.2118001)"
+
+      # The otlphttp exporter is used to send traces to Google Cloud Trace using OTLP http/proto
+      # The otlp exporter could also be used to send them using OTLP grpc
+      otlphttp:
+        encoding: proto
+        endpoint: https://telemetry.googleapis.com
+        # Use the googleclientauth extension to authenticate with Google credentials
+        auth:
+          authenticator: googleclientauth
+        headers:
+          user_agent: "GKE-Managed-Open-Telemetry-Collector/0.137.0 (GKE/1.33.5-gke.2118001)"
+
+      # {{/* We use a separate exporter for self-metrics so we can calculate SLOs properly.
+      #      See go/gke-slo:managed-otel for more details. */}}
+      otlphttp/self-metrics:
+        encoding: proto
+        endpoint: https://telemetry.googleapis.com
+        # Use the googleclientauth extension to authenticate with Google credentials
+        auth:
+          authenticator: googleclientauth
+
+      debug: {}
+
+
+    extensions:
+      googleclientauth:
+
+
+    processors:
+      filter/self-metrics:
+        metrics:
+          include:
+            match_type: strict
+            metric_names:
+            - otelcol_exporter_send_failed_log_records
+            - otelcol_exporter_send_failed_metric_points
+            - otelcol_exporter_send_failed_spans
+            - otelcol_exporter_sent_log_records
+            - otelcol_exporter_sent_metric_points
+            - otelcol_exporter_sent_spans
+            - otelcol_receiver_refused_log_records
+            - otelcol_receiver_refused_metric_points
+            - otelcol_receiver_refused_spans
+            - otelcol_receiver_accepted_log_records
+            - otelcol_receiver_accepted_metric_points
+            - otelcol_receiver_accepted_spans
+            - otelcol_exporter_queue_capacity
+            - otelcol_exporter_queue_size
+            - otelcol_exporter_enqueue_failed_log_records
+            - otelcol_exporter_enqueue_failed_metric_points
+            - otelcol_exporter_enqueue_failed_spans
+            - otelcol_processor_incoming_items
+            - otelcol_processor_outgoing_items
+      batch/logs:
+        send_batch_max_size: 200
+        send_batch_size: 200
+        timeout: 5s
+      batch/metrics:
+        send_batch_max_size: 200
+        send_batch_size: 200
+        timeout: 5s
+      batch/traces:
+        send_batch_max_size: 8192
+        send_batch_size: 8192
+        timeout: 5s
+
+      k8sattributes:
+        extract:
+          metadata:
+          - k8s.namespace.name
+          - k8s.deployment.name
+          - k8s.statefulset.name
+          - k8s.daemonset.name
+          - k8s.cronjob.name
+          - k8s.job.name
+          - k8s.replicaset.name
+          - k8s.node.name
+          - k8s.pod.name
+          - k8s.pod.uid
+          - k8s.pod.start_time
+        passthrough: false
+        pod_association:
+        - sources:
+          - from: resource_attribute
+            name: k8s.pod.ip
+        - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+        - sources:
+          - from: connection
+
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 65
+        spike_limit_percentage: 20
+
+      transform/self-metrics-k8s-container-attributes:
+        metric_statements:
+        - context: resource
+          statements:
+          - set(resource.attributes["gcp.resource_type"], "k8s_container")
+          - set(resource.attributes["gcp.k8s_container.project_id"], "jeffluoo-gke-dev")
+          - set(resource.attributes["gcp.k8s_container.location"], "us-east1")
+          - set(resource.attributes["gcp.k8s_container.cluster_name"], "obi-receiver-test")
+          - set(resource.attributes["gcp.k8s_container.namespace_name"], "${env:K8S_POD_NAMESPACE}")
+          - set(resource.attributes["gcp.k8s_container.pod_name"], "${env:K8S_POD_NAME}")
+          - set(resource.attributes["gcp.k8s_container.container_name"], "opentelemetry-collector")
+
+        # Ensure that we avoid the instrumentation_name label from being added in the telemetry API.
+        - context: scope
+          statements:
+          - set(scope.name, "")
+
+        - context: datapoint
+          statements:
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_send_failed_log_records") where metric.name == "otelcol_exporter_send_failed_log_records"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_send_failed_metric_points") where metric.name == "otelcol_exporter_send_failed_metric_points"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_send_failed_spans") where metric.name == "otelcol_exporter_send_failed_spans"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_sent_log_records") where metric.name == "otelcol_exporter_sent_log_records"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_sent_metric_points") where metric.name == "otelcol_exporter_sent_metric_points"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_sent_spans") where metric.name == "otelcol_exporter_sent_spans"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_refused_log_records") where metric.name == "otelcol_receiver_refused_log_records"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_refused_metric_points") where metric.name == "otelcol_receiver_refused_metric_points"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_refused_spans") where metric.name == "otelcol_receiver_refused_spans"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_accepted_log_records") where metric.name == "otelcol_receiver_accepted_log_records"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_accepted_metric_points") where metric.name == "otelcol_receiver_accepted_metric_points"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_receiver_accepted_spans") where metric.name == "otelcol_receiver_accepted_spans"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_queue_capacity") where metric.name == "otelcol_exporter_queue_capacity"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_queue_size") where metric.name == "otelcol_exporter_queue_size"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_enqueue_failed_log_records") where metric.name == "otelcol_exporter_enqueue_failed_log_records"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_enqueue_failed_metric_points") where metric.name == "otelcol_exporter_enqueue_failed_metric_points"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_exporter_enqueue_failed_spans") where metric.name == "otelcol_exporter_enqueue_failed_spans"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_processor_incoming_items") where metric.name == "otelcol_processor_incoming_items"
+          - set(metric.name, "kubernetes.io/internal/addons/managed_otel/otelcol_processor_outgoing_items") where metric.name == "otelcol_processor_outgoing_items"
+          - set(attributes["otel_signal"], attributes["otel.signal"])
+          - delete_key(attributes, "otel.signal")
+
+
+      resourcedetection:
+        detectors: [gcp]
+        timeout: 10s
+
+      transform/collision:
+        metric_statements:
+        - context: datapoint
+          statements:
+          - set(attributes["exported_location"], attributes["location"])
+          - delete_key(attributes, "location")
+          - set(attributes["exported_cluster"], attributes["cluster"])
+          - delete_key(attributes, "cluster")
+          - set(attributes["exported_namespace"], attributes["namespace"])
+          - delete_key(attributes, "namespace")
+          - set(attributes["exported_job"], attributes["job"])
+          - delete_key(attributes, "job")
+          - set(attributes["exported_instance"], attributes["instance"])
+          - delete_key(attributes, "instance")
+          - set(attributes["exported_project_id"], attributes["project_id"])
+          - delete_key(attributes, "project_id")
+
+      # The relative ordering of statements between ReplicaSet & Deployment and Job & CronJob are important.
+      # The ordering of these controllers is decided based on the k8s controller documentation available at
+      # https://kubernetes.io/docs/concepts/workloads/controllers.
+      # The relative ordering of the other controllers in this list is inconsequential since they directly
+      # create pods.
+      transform/aco-gke:
+        log_statements:
+        - context: log
+          statements:
+          - set(attributes["logging.gke.io/top_level_controller_type"], "ReplicaSet") where resource.attributes["k8s.replicaset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.replicaset.name"]) where resource.attributes["k8s.replicaset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_type"], "Deployment") where resource.attributes["k8s.deployment.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_type"], "DaemonSet") where resource.attributes["k8s.daemonset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.daemonset.name"]) where resource.attributes["k8s.daemonset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_type"], "StatefulSet") where resource.attributes["k8s.statefulset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.statefulset.name"]) where resource.attributes["k8s.statefulset.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_type"], "Job") where resource.attributes["k8s.job.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.job.name"]) where resource.attributes["k8s.job.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_type"], "CronJob") where resource.attributes["k8s.cronjob.name"] != nil
+          - set(attributes["logging.gke.io/top_level_controller_name"], resource.attributes["k8s.cronjob.name"]) where resource.attributes["k8s.cronjob.name"] != nil
+
+        metric_statements:
+        - context: datapoint
+          statements:
+          - set(attributes["top_level_controller_type"], "ReplicaSet") where resource.attributes["k8s.replicaset.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.replicaset.name"]) where resource.attributes["k8s.replicaset.name"] != nil
+          - set(attributes["top_level_controller_type"], "Deployment") where resource.attributes["k8s.deployment.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil
+          - set(attributes["top_level_controller_type"], "DaemonSet") where resource.attributes["k8s.daemonset.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.daemonset.name"]) where resource.attributes["k8s.daemonset.name"] != nil
+          - set(attributes["top_level_controller_type"], "StatefulSet") where resource.attributes["k8s.statefulset.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.statefulset.name"]) where resource.attributes["k8s.statefulset.name"] != nil
+          - set(attributes["top_level_controller_type"], "Job") where resource.attributes["k8s.job.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.job.name"]) where resource.attributes["k8s.job.name"] != nil
+          - set(attributes["top_level_controller_type"], "CronJob") where resource.attributes["k8s.cronjob.name"] != nil
+          - set(attributes["top_level_controller_name"], resource.attributes["k8s.cronjob.name"]) where resource.attributes["k8s.cronjob.name"] != nil
+
+      resource/gcp_project_id:
+        attributes:
+        - key: gcp.project_id
+          value: "jeffluoo-gke-dev"
+          action: insert
+
+    receivers:
+      obi:
+        discovery:
+          services:
+            - k8s_pod_name: ".+"
+      otlp:
+        protocols:
+          grpc:
+            endpoint: ${env:K8S_POD_IP}:4317
+          http:
+            cors:
+              allowed_origins:
+              - http://*
+              - https://*
+            endpoint: ${env:K8S_POD_IP}:4318
+      otlp/self-metrics:
+        protocols:
+          grpc:
+            endpoint: ${env:K8S_POD_IP}:14317
+
+    service:
+      extensions:
+      - googleclientauth
+      pipelines:
+        logs:
+          exporters:
+          - googlecloud
+          processors:
+          - k8sattributes
+          - resourcedetection
+          - memory_limiter
+          - transform/aco-gke
+          - batch/logs
+          receivers:
+          - otlp
+        metrics/otlp:
+          exporters:
+          - otlphttp
+          processors:
+          # {{/* Note that the metricsstarttime processor is not included here because we only use the otlp receiver for metrics, so it is a no-op. */}}
+          # {{/* TODO(b/433951115): Consider adding the interval processor here to rate limit the metrics once https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/37905 is fixed. */}}
+          - k8sattributes
+          - memory_limiter
+          - resource/gcp_project_id
+          - resourcedetection
+          - transform/collision
+          - transform/aco-gke
+          - batch/metrics
+          receivers:
+          - otlp
+        metrics/self-metrics:
+          exporters:
+          - otlphttp/self-metrics
+          - debug
+          processors:
+          - filter/self-metrics
+          - k8sattributes
+          - memory_limiter
+          - resource/gcp_project_id
+          - resourcedetection
+          # This adds the necessary k8s_container monitored resource attributes to the self-metrics,
+          # even if the Kubernetes and GCP resource detectors failed to detect them.
+          - transform/self-metrics-k8s-container-attributes
+          - batch/metrics
+          receivers:
+          - otlp/self-metrics
+        traces:
+          exporters:
+          - otlphttp
+          processors:
+          - k8sattributes
+          - memory_limiter
+          - resource/gcp_project_id
+          - resourcedetection
+          - transform/aco-gke
+          - batch/traces
+          receivers:
+          - otlp
+          - obi
+      telemetry:
+        logs:
+          level: info
+          encoding: json
+        metrics:
+          readers:
+          - periodic:
+              interval: 60000
+              exporter:
+                otlp:
+                  protocol: grpc
+                  # Use plaintext for self-metrics.
+                  endpoint: http://${env:K8S_POD_IP}:14317
+                  insecure: true
+---
+apiVersion: apps/v1
+kind: DaemonSet  # Changed from Deployment
+metadata:
+  annotations:
+    components.gke.io/layer: addon
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+  name: opentelemetry-collector
+  namespace: gke-managed-otel
+spec:
+  selector:
+    matchLabels:
+      app: opentelemetry-collector
+  template:
+    metadata:
+      labels:
+        app: opentelemetry-collector
+    spec:
+      hostNetwork: true
+      hostPID: true
+      serviceAccountName: opentelemetry-collector
+      containers:
+      - name: opentelemetry-collector
+        image: gcr.io/jeffluoo-gke-dev/otelcol-obi:latest
+        imagePullPolicy: Always
+        args:
+        - "--config=/conf/collector.yaml"
+        env:
+        - name: K8S_POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: K8S_POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: K8S_POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        ports:
+        - containerPort: 8889
+          name: metrics
+        - containerPort: 4317
+          name: otlp-grpc
+        - containerPort: 4318
+          name: otlp-http
+        - containerPort: 8000
+          name: obi
+        resources:
+          limits:
+            memory: 1000Mi
+          requests:
+            cpu: 200m
+            memory: 200Mi
+        securityContext:
+          allowPrivilegeEscalation: true
+          capabilities:
+            add:
+              - BPF                 
+              - SYS_PTRACE          
+              - NET_RAW             
+              - CHECKPOINT_RESTORE  
+              - DAC_READ_SEARCH     
+              - PERFMON             
+              - NET_ADMIN           
+              - SYS_ADMIN          
+            drop:
+            - ALL
+          privileged: true
+          readOnlyRootFilesystem: false
+        volumeMounts:
+        - mountPath: /conf
+          name: collector-config
+      volumes:
+      - name: collector-config
+        configMap:
+          name: collector-config
+          items:
+          - key: collector.yaml
+            path: collector.yaml
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    components.gke.io/layer: addon
+  labels:
+    app.kubernetes.io/name: gke-managed-opentelemetry-collector
+  name: opentelemetry-collector
+  namespace: gke-managed-otel
+spec:
+  # Changed to Local to preserve client IP and reduce cross-node traffic
+  internalTrafficPolicy: Local 
+  ports:
+  - name: otel-grpc
+    port: 4317
+    protocol: TCP
+    targetPort: 4317
+  - name: otlp-http
+    port: 4318
+    protocol: TCP
+    targetPort: 4318
+  selector:
+    app: opente
